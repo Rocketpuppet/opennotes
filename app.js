@@ -1,0 +1,401 @@
+import { strokeHit } from './geom.js';
+
+const W = 1240, H = 1754; // logical page size (A4 ratio); PDF pages keep their own height
+const $ = s => document.querySelector(s);
+const COLORS = ['#111111', '#1d4ed8', '#dc2626', '#16a34a', '#9333ea', '#f59e0b'];
+const PDFJS = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/';
+
+// ---------- storage: IndexedDB, one record per notebook ----------
+const dbp = new Promise((res, rej) => {
+  const r = indexedDB.open('opennotes', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('notebooks', { keyPath: 'id' });
+  r.onsuccess = () => res(r.result);
+  r.onerror = () => rej(r.error);
+});
+async function tx(mode, fn) {
+  const db = await dbp;
+  return new Promise((res, rej) => {
+    const t = db.transaction('notebooks', mode);
+    const req = fn(t.objectStore('notebooks'));
+    t.oncomplete = () => res(req.result);
+    t.onerror = () => rej(t.error);
+  });
+}
+const store = {
+  all: () => tx('readonly', s => s.getAll()),
+  put: nb => tx('readwrite', s => s.put(nb)),
+  del: id => tx('readwrite', s => s.delete(id)),
+};
+navigator.storage?.persist?.(); // ask the browser not to evict notes
+
+let saveTimer = null;
+function scheduleSave() {
+  nb.updated = Date.now();
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(flushSave, 400);
+}
+function flushSave() {
+  if (!saveTimer || !nb) return;
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  store.put(nb).catch(e => alert('Could not save your notes: ' + e.message + '\nUse Backup to keep a copy.'));
+}
+document.addEventListener('visibilitychange', () => document.hidden && flushSave());
+
+// ---------- state ----------
+let nb = null, pageIdx = 0;
+let tool = 'pen', color = COLORS[0], size = 4, fingerDraw = false;
+let undoStack = [], redoStack = [];
+let cur = null, activePointer = null, erasing = false, eraseStartLen = 0;
+let scale = 1;
+const ink = $('#ink'), live = $('#live'), pageEl = $('#page');
+const ictx = ink.getContext('2d'), lctx = live.getContext('2d');
+const page = () => nb.pages[pageIdx];
+const pageH = p => p.h || H;
+const newNotebook = (name, pages = [{ strokes: [] }]) =>
+  ({ id: crypto.randomUUID(), name, paper: 'lined', pages, updated: Date.now() });
+
+// ---------- library ----------
+async function showLibrary() {
+  flushSave();
+  nb = null;
+  $('#editor').hidden = true;
+  $('#library').hidden = false;
+  const list = (await store.all()).sort((a, b) => b.updated - a.updated);
+  const grid = $('#grid');
+  grid.replaceChildren();
+  if (!list.length) grid.append(Object.assign(document.createElement('p'), { className: 'empty', textContent: 'No notebooks yet. Create one or import a PDF.' }));
+  for (const n of list) {
+    const card = document.createElement('div');
+    card.className = 'card';
+    const open = Object.assign(document.createElement('button'), { className: 'open' });
+    open.append(Object.assign(document.createElement('strong'), { textContent: n.name }),
+      Object.assign(document.createElement('span'), { textContent: `${n.pages.length} page${n.pages.length > 1 ? 's' : ''} · ${new Date(n.updated).toLocaleDateString()}` }));
+    open.onclick = () => openNotebook(n);
+    const ren = Object.assign(document.createElement('button'), { textContent: 'Rename' });
+    ren.onclick = async () => {
+      const name = prompt('Notebook name', n.name);
+      if (name?.trim()) { n.name = name.trim(); await store.put(n); showLibrary(); }
+    };
+    const del = Object.assign(document.createElement('button'), { textContent: 'Delete', className: 'danger' });
+    del.onclick = async () => {
+      if (confirm(`Delete "${n.name}"? This cannot be undone.`)) { await store.del(n.id); showLibrary(); }
+    };
+    card.append(open, ren, del);
+    grid.append(card);
+  }
+}
+
+$('#newNb').onclick = async () => {
+  const name = prompt('Notebook name', 'Untitled');
+  if (!name?.trim()) return;
+  const n = newNotebook(name.trim());
+  await store.put(n);
+  openNotebook(n);
+};
+
+// ---------- editor ----------
+function openNotebook(n) {
+  nb = n;
+  $('#library').hidden = true;
+  $('#editor').hidden = false;
+  $('#title').textContent = n.name;
+  $('#paper').value = n.paper;
+  goPage(0);
+}
+function goPage(i) {
+  pageIdx = Math.max(0, Math.min(nb.pages.length - 1, i));
+  undoStack = []; redoStack = [];
+  $('#pageNo').textContent = `${pageIdx + 1} / ${nb.pages.length}`;
+  layout();
+  $('#scroller').scrollTop = 0;
+}
+function layout() {
+  const cssW = Math.min($('#scroller').clientWidth - 24, 1100);
+  const cssH = cssW * pageH(page()) / W;
+  pageEl.style.width = cssW + 'px';
+  pageEl.style.height = cssH + 'px';
+  const dpr = devicePixelRatio || 1;
+  for (const c of [ink, live]) { c.width = Math.round(cssW * dpr); c.height = Math.round(cssH * dpr); }
+  scale = (cssW * dpr) / W;
+  render();
+}
+addEventListener('resize', () => nb && layout());
+
+function render() {
+  ictx.setTransform(scale, 0, 0, scale, 0, 0);
+  renderPage(ictx, page(), nb.paper, render);
+}
+
+const bgCache = new WeakMap();
+function bgImage(p) {
+  let img = bgCache.get(p);
+  if (!img) { img = new Image(); img.src = p.bg; bgCache.set(p, img); }
+  return img;
+}
+// Draws a page; if its PDF background is still loading, calls onReady once it has.
+function renderPage(c, p, paper, onReady) {
+  const h = pageH(p);
+  c.fillStyle = '#fff';
+  c.fillRect(0, 0, W, h);
+  if (p.bg) {
+    const img = bgImage(p);
+    if (img.complete) c.drawImage(img, 0, 0, W, h);
+    else img.onload = () => onReady?.();
+  } else drawPaper(c, paper, h);
+  for (const s of p.strokes) drawStroke(c, s);
+}
+
+function drawPaper(c, paper, h) {
+  const g = 62;
+  c.strokeStyle = '#cfdcec';
+  c.fillStyle = '#aab8cc';
+  c.lineWidth = 2;
+  c.beginPath();
+  if (paper === 'lined') {
+    for (let y = 186; y < h; y += g) { c.moveTo(0, y); c.lineTo(W, y); }
+    c.stroke();
+    c.strokeStyle = '#f2b8b8';
+    c.beginPath(); c.moveTo(150, 0); c.lineTo(150, h);
+  } else if (paper === 'grid') {
+    for (let x = g; x < W; x += g) { c.moveTo(x, 0); c.lineTo(x, h); }
+    for (let y = g; y < h; y += g) { c.moveTo(0, y); c.lineTo(W, y); }
+  } else if (paper === 'dots') {
+    for (let x = g; x < W; x += g) for (let y = g; y < h; y += g) c.fillRect(x - 2, y - 2, 4, 4);
+  }
+  c.stroke();
+}
+
+function drawStroke(c, s) {
+  const p = s.points;
+  c.lineCap = c.lineJoin = 'round';
+  c.strokeStyle = s.color;
+  if (s.tool === 'hl') { // one path so overlapping segments don't darken
+    c.globalAlpha = 0.35;
+    c.lineWidth = s.width;
+    c.beginPath();
+    c.moveTo(p[0][0], p[0][1]);
+    for (const q of p) c.lineTo(q[0], q[1]);
+    c.stroke();
+    c.globalAlpha = 1;
+    return;
+  }
+  for (let i = 0; i < p.length; i++) { // per-segment width follows pencil pressure
+    const a = p[Math.max(0, i - 1)], b = p[i];
+    c.lineWidth = s.width * (0.4 + 1.2 * b[2]);
+    c.beginPath();
+    c.moveTo(a[0], a[1]);
+    c.lineTo(b[0], b[1]);
+    c.stroke();
+  }
+}
+
+// ---------- input: Apple Pencil draws, fingers scroll (palm rejection) ----------
+const canDraw = e => e.pointerType === 'pen' || (e.pointerType === 'mouse' && e.button === 0) || (e.pointerType === 'touch' && fingerDraw);
+function toPage(e) {
+  const r = live.getBoundingClientRect();
+  const pr = e.pointerType === 'pen' ? e.pressure : 0.5;
+  return [Math.round((e.clientX - r.left) / r.width * W * 10) / 10,
+    Math.round((e.clientY - r.top) / r.height * pageH(page()) * 10) / 10,
+    Math.round(pr * 100) / 100];
+}
+function snapshot() { undoStack.push(page().strokes.slice()); redoStack = []; }
+function eraseAt(pt) {
+  const before = page().strokes.length;
+  page().strokes = page().strokes.filter(s => !strokeHit(s, pt[0], pt[1], size * 3 + 6));
+  if (page().strokes.length !== before) render();
+}
+function drawLive() {
+  lctx.setTransform(1, 0, 0, 1, 0, 0);
+  lctx.clearRect(0, 0, live.width, live.height);
+  lctx.setTransform(scale, 0, 0, scale, 0, 0);
+  drawStroke(lctx, cur);
+}
+
+live.addEventListener('pointerdown', e => {
+  if (activePointer !== null || !canDraw(e)) return;
+  activePointer = e.pointerId;
+  live.setPointerCapture(e.pointerId);
+  const pt = toPage(e);
+  if (tool === 'eraser') {
+    snapshot();
+    erasing = true;
+    eraseStartLen = page().strokes.length;
+    eraseAt(pt);
+    return;
+  }
+  cur = { tool, color, width: tool === 'hl' ? size * 5 : size, points: [pt] };
+  drawLive();
+});
+live.addEventListener('pointermove', e => {
+  if (e.pointerId !== activePointer) return;
+  for (const ev of e.getCoalescedEvents?.() ?? [e]) {
+    const pt = toPage(ev);
+    if (erasing) eraseAt(pt); else cur.points.push(pt);
+  }
+  if (cur) drawLive();
+});
+function endStroke(e) {
+  if (e.pointerId !== activePointer) return;
+  activePointer = null;
+  if (erasing) {
+    erasing = false;
+    if (page().strokes.length === eraseStartLen) undoStack.pop(); // nothing erased
+    else scheduleSave();
+    return;
+  }
+  snapshot();
+  page().strokes.push(cur);
+  ictx.setTransform(scale, 0, 0, scale, 0, 0);
+  drawStroke(ictx, cur);
+  cur = null;
+  lctx.setTransform(1, 0, 0, 1, 0, 0);
+  lctx.clearRect(0, 0, live.width, live.height);
+  scheduleSave();
+}
+live.addEventListener('pointerup', endStroke);
+live.addEventListener('pointercancel', endStroke);
+// Stop iOS from scrolling / showing the magnifier while the Pencil (or finger, in finger mode) draws.
+for (const type of ['touchstart', 'touchmove']) {
+  live.addEventListener(type, e => {
+    if (fingerDraw || [...e.touches].some(t => t.touchType === 'stylus')) e.preventDefault();
+  }, { passive: false });
+}
+
+// ---------- toolbar ----------
+for (const b of document.querySelectorAll('[data-tool]')) {
+  b.onclick = () => {
+    tool = b.dataset.tool;
+    document.querySelectorAll('[data-tool]').forEach(x => x.setAttribute('aria-pressed', x === b));
+  };
+}
+for (const c of COLORS) {
+  const b = document.createElement('button');
+  b.className = 'swatch';
+  b.style.background = c;
+  b.setAttribute('aria-label', 'Color ' + c);
+  b.setAttribute('aria-pressed', c === color);
+  b.onclick = () => {
+    color = c;
+    if (tool === 'eraser') $('[data-tool="pen"]').click();
+    document.querySelectorAll('.swatch').forEach(x => x.setAttribute('aria-pressed', x === b));
+  };
+  $('#colors').append(b);
+}
+$('#size').onchange = e => { size = +e.target.value; };
+$('#finger').onclick = e => {
+  fingerDraw = !fingerDraw;
+  e.currentTarget.setAttribute('aria-pressed', fingerDraw);
+};
+$('#paper').onchange = e => { nb.paper = e.target.value; render(); scheduleSave(); };
+$('#undo').onclick = () => {
+  if (!undoStack.length) return;
+  redoStack.push(page().strokes);
+  page().strokes = undoStack.pop();
+  render(); scheduleSave();
+};
+$('#redo').onclick = () => {
+  if (!redoStack.length) return;
+  undoStack.push(page().strokes);
+  page().strokes = redoStack.pop();
+  render(); scheduleSave();
+};
+$('#back').onclick = showLibrary;
+$('#prev').onclick = () => goPage(pageIdx - 1);
+$('#next').onclick = () => goPage(pageIdx + 1);
+$('#addPage').onclick = () => {
+  nb.pages.splice(pageIdx + 1, 0, { strokes: [] });
+  scheduleSave();
+  goPage(pageIdx + 1);
+};
+$('#delPage').onclick = () => {
+  if (nb.pages.length === 1) return alert('A notebook needs at least one page.');
+  if (!confirm(`Delete page ${pageIdx + 1}? This cannot be undone.`)) return;
+  nb.pages.splice(pageIdx, 1);
+  scheduleSave();
+  goPage(pageIdx);
+};
+addEventListener('keydown', e => {
+  if (!nb || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'z') return;
+  e.preventDefault();
+  (e.shiftKey ? $('#redo') : $('#undo')).click();
+});
+
+// ---------- export to PDF (via the print sheet: iPad "Save to Files" / "Print to PDF") ----------
+$('#export').onclick = async () => {
+  const out = $('#print');
+  out.replaceChildren();
+  for (const p of nb.pages) {
+    if (p.bg) await bgImage(p).decode().catch(() => {});
+    const c = document.createElement('canvas');
+    c.width = W; c.height = pageH(p);
+    renderPage(c.getContext('2d'), p, nb.paper);
+    out.append(Object.assign(document.createElement('img'), { src: c.toDataURL('image/jpeg', 0.9) }));
+  }
+  const old = document.title;
+  document.title = nb.name; // becomes the suggested PDF file name
+  window.print();
+  document.title = old;
+};
+
+// ---------- import a PDF (lecture slides, worksheets) as a new notebook ----------
+$('#pdfIn').onchange = async e => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  const status = $('#status');
+  try {
+    status.textContent = 'Loading PDF reader…';
+    // shortcut: pdf.js comes from a CDN, so the first import needs internet; vendor it if offline import matters.
+    const pdfjs = await import(PDFJS + 'pdf.min.mjs');
+    pdfjs.GlobalWorkerOptions.workerSrc = PDFJS + 'pdf.worker.min.mjs';
+    const doc = await pdfjs.getDocument({ data: await file.arrayBuffer() }).promise;
+    const pages = [];
+    for (let i = 1; i <= doc.numPages; i++) {
+      status.textContent = `Importing page ${i} of ${doc.numPages}…`;
+      const pg = await doc.getPage(i);
+      const vp = pg.getViewport({ scale: 1600 / pg.getViewport({ scale: 1 }).width });
+      const c = document.createElement('canvas');
+      c.width = vp.width; c.height = vp.height;
+      await pg.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+      pages.push({ h: Math.round(W * vp.height / vp.width), bg: c.toDataURL('image/jpeg', 0.85), strokes: [] });
+    }
+    const n = newNotebook(file.name.replace(/\.pdf$/i, ''), pages);
+    await store.put(n);
+    status.textContent = '';
+    openNotebook(n);
+  } catch (err) {
+    status.textContent = '';
+    alert('Could not import that PDF: ' + err.message);
+  }
+};
+
+// ---------- backup / restore (all notebooks as one JSON file) ----------
+$('#backup').onclick = async () => {
+  const blob = new Blob([JSON.stringify(await store.all())], { type: 'application/json' });
+  const a = Object.assign(document.createElement('a'), {
+    href: URL.createObjectURL(blob),
+    download: `opennotes-backup-${new Date().toISOString().slice(0, 10)}.json`,
+  });
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+};
+const validNotebook = n => n && typeof n.id === 'string' && typeof n.name === 'string' && Array.isArray(n.pages) &&
+  n.pages.every(p => p && Array.isArray(p.strokes) && (p.bg === undefined || (typeof p.bg === 'string' && p.bg.startsWith('data:image/'))));
+$('#restoreIn').onchange = async e => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const list = JSON.parse(await file.text());
+    if (!Array.isArray(list) || !list.every(validNotebook)) throw new Error('not an OpenNotes backup');
+    if (!confirm(`Restore ${list.length} notebook(s)? Notebooks with the same id will be replaced.`)) return;
+    for (const n of list) await store.put({ paper: 'lined', updated: Date.now(), ...n });
+    showLibrary();
+  } catch (err) {
+    alert('Could not restore: ' + err.message);
+  }
+};
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+showLibrary();
