@@ -1,4 +1,4 @@
-import { strokeHit } from './geom.js';
+import { strokeHit, smooth, segment, segStart, tailStart } from './geom.js';
 
 const W = 1240, H = 1754; // logical page size (A4 ratio); PDF pages keep their own height
 const $ = s => document.querySelector(s);
@@ -44,12 +44,12 @@ document.addEventListener('visibilitychange', () => document.hidden && flushSave
 
 // ---------- state ----------
 let nb = null, pageIdx = 0;
-let tool = 'pen', color = COLORS[0], size = 4, fingerDraw = false;
+let tool = 'ballpoint', lastInk = 'ballpoint', color = COLORS[0], size = 4, fingerDraw = false;
 let undoStack = [], redoStack = [];
 let cur = null, activePointer = null, erasing = false, eraseStartLen = 0;
 let scale = 1;
-const ink = $('#ink'), live = $('#live'), pageEl = $('#page');
-const ictx = ink.getContext('2d'), lctx = live.getContext('2d');
+const ink = $('#ink'), live = $('#live'), tip = $('#tip'), wet = $('#wet'), pageEl = $('#page');
+const ictx = ink.getContext('2d'), lctx = live.getContext('2d'), tctx = tip.getContext('2d');
 const page = () => nb.pages[pageIdx];
 const pageH = p => p.h || H;
 const newNotebook = (name, pages = [{ strokes: [] }]) =>
@@ -116,7 +116,7 @@ function layout() {
   pageEl.style.width = cssW + 'px';
   pageEl.style.height = cssH + 'px';
   const dpr = devicePixelRatio || 1;
-  for (const c of [ink, live]) { c.width = Math.round(cssW * dpr); c.height = Math.round(cssH * dpr); }
+  for (const c of [ink, live, tip]) { c.width = Math.round(cssW * dpr); c.height = Math.round(cssH * dpr); }
   scale = (cssW * dpr) / W;
   render();
 }
@@ -166,77 +166,147 @@ function drawPaper(c, paper, h) {
   c.stroke();
 }
 
-function drawStroke(c, s) {
-  const p = s.points;
-  c.lineCap = c.lineJoin = 'round';
+// 'pen' is what pressure strokes were saved as before the Pen/Pencil split.
+const isPressure = s => s.tool === 'pencil' || s.tool === 'pen';
+
+// Pencil: dense samples drawn as round-capped polylines, split only where the width (rounded
+// to 0.2 units, far below a pixel) changes: width follows pressure without one draw per sample.
+const diameter = (s, q) => Math.round(s.width * (0.4 + 1.2 * q[2]) * 5) / 5;
+function pressureRuns(s, samples) {
+  const runs = [];
+  let run = null, last = samples[0];
+  for (const q of samples) {
+    const w = diameter(s, q);
+    if (!run || run.w !== w) {
+      run = { w, path: new Path2D() };
+      run.path.moveTo(last[0], last[1]);
+      if (!runs.length) run.path.lineTo(last[0] + 0.01, last[1]); // lets a tap show as a dot
+      runs.push(run);
+    }
+    run.path.lineTo(q[0], q[1]);
+    last = q;
+  }
+  return runs;
+}
+// Pen and highlighter: one constant-width curve through segment midpoints.
+function curvePath(s) {
+  const p = s.points, path = new Path2D();
+  path.moveTo(p[0][0], p[0][1]);
+  if (p.length === 1 || p.every(q => q[0] === p[0][0] && q[1] === p[0][1])) {
+    path.arc(p[0][0], p[0][1], 0.1, 0, 2 * Math.PI); // a tap -> round dot
+    return path;
+  }
+  for (let i = 1; i < p.length - 1; i++) {
+    path.quadraticCurveTo(p[i][0], p[i][1], (p[i][0] + p[i + 1][0]) / 2, (p[i][1] + p[i + 1][1]) / 2);
+  }
+  path.lineTo(p.at(-1)[0], p.at(-1)[1]);
+  return path;
+}
+const pathCache = new WeakMap(); // finished strokes never change, so build each path once
+function inkStyle(c, s) {
   c.strokeStyle = s.color;
-  if (s.tool === 'hl') { // one path so overlapping segments don't darken
-    c.globalAlpha = 0.35;
-    c.lineWidth = s.width;
-    c.beginPath();
-    c.moveTo(p[0][0], p[0][1]);
-    for (const q of p) c.lineTo(q[0], q[1]);
-    c.stroke();
-    c.globalAlpha = 1;
-    return;
-  }
-  for (let i = 0; i < p.length; i++) { // per-segment width follows pencil pressure
-    const a = p[Math.max(0, i - 1)], b = p[i];
-    c.lineWidth = s.width * (0.4 + 1.2 * b[2]);
-    c.beginPath();
-    c.moveTo(a[0], a[1]);
-    c.lineTo(b[0], b[1]);
-    c.stroke();
-  }
+  c.lineWidth = s.width;
+  c.lineCap = c.lineJoin = 'round';
+}
+// shape: a Path2D (pen, highlighter) or pencil width runs
+function paint(c, shape) {
+  if (shape instanceof Path2D) return c.stroke(shape);
+  for (const r of shape) { c.lineWidth = r.w; c.stroke(r.path); }
+}
+function drawStroke(c, s) {
+  let shape = pathCache.get(s);
+  if (!shape) pathCache.set(s, shape = isPressure(s) ? pressureRuns(s, smooth(s.points)) : curvePath(s));
+  inkStyle(c, s);
+  c.globalAlpha = s.tool === 'hl' ? 0.35 : 1;
+  paint(c, shape);
+  c.globalAlpha = 1;
 }
 
 // ---------- input: Apple Pencil draws, fingers scroll (palm rejection) ----------
-const canDraw = e => e.pointerType === 'pen' || (e.pointerType === 'mouse' && e.button === 0) || (e.pointerType === 'touch' && fingerDraw);
-function toPage(e) {
-  const r = live.getBoundingClientRect();
-  const pr = e.pointerType === 'pen' ? e.pressure : 0.5;
-  return [Math.round((e.clientX - r.left) / r.width * W * 10) / 10,
-    Math.round((e.clientY - r.top) / r.height * pageH(page()) * 10) / 10,
-    Math.round(pr * 100) / 100];
+// iPad Safari reports the Pencil through touch events at a higher rate than pointer events,
+// so there the Pencil is read from touches (touchType 'stylus') and pen pointer events are ignored.
+const iosStylus = typeof Touch !== 'undefined' && 'touchType' in Touch.prototype;
+const canDraw = e => (e.pointerType === 'pen' && !iosStylus) || (e.pointerType === 'mouse' && e.button === 0) || (e.pointerType === 'touch' && fingerDraw);
+const round2 = v => Math.round(v * 100) / 100;
+let rect = null, predicted = [], frame = 0, liveDone = 0, renderFrame = 0;
+function toPage(x, y, pressure) { // rect is read once per stroke: the page can't scroll mid-stroke
+  return [Math.round((x - rect.left) / rect.width * W * 10) / 10,
+    Math.round((y - rect.top) / rect.height * pageH(page()) * 10) / 10, pressure];
 }
 function snapshot() { undoStack.push(page().strokes.slice()); redoStack = []; }
 function eraseAt(pt) {
   const before = page().strokes.length;
   page().strokes = page().strokes.filter(s => !strokeHit(s, pt[0], pt[1], size * 3 + 6));
-  if (page().strokes.length !== before) render();
+  if (page().strokes.length !== before) renderFrame ||= requestAnimationFrame(() => { renderFrame = 0; render(); }); // one repaint per frame
 }
+function clear(c) {
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.clearRect(0, 0, c.canvas.width, c.canvas.height);
+}
+const clearLive = () => { clear(lctx); clear(tctx); };
+// Draw at most once per display frame, however fast samples arrive. Work per frame stays
+// constant however long the stroke gets: finished curve pieces are drawn once onto the live
+// layer, and only the short unfinished end (plus predicted points) is redrawn on the tip layer.
+// The wet layers are drawn opaque; the highlighter's transparency is the #wet group's CSS opacity.
+const requestLive = () => { frame ||= requestAnimationFrame(drawLive); };
 function drawLive() {
-  lctx.setTransform(1, 0, 0, 1, 0, 0);
-  lctx.clearRect(0, 0, live.width, live.height);
+  frame = 0;
+  if (!cur) return;
+  const p = cur.points, n = p.length, pr = isPressure(cur);
   lctx.setTransform(scale, 0, 0, scale, 0, 0);
-  drawStroke(lctx, cur);
+  inkStyle(lctx, cur);
+  for (let i = liveDone + 1; i <= n - 2; i++) {
+    const a = segStart(p, i);
+    if (pr) paint(lctx, pressureRuns(cur, [a, ...segment(p, i)]));
+    else {
+      const path = new Path2D();
+      path.moveTo(a[0], a[1]);
+      path.quadraticCurveTo(p[i][0], p[i][1], (p[i][0] + p[i + 1][0]) / 2, (p[i][1] + p[i + 1][1]) / 2);
+      paint(lctx, path);
+    }
+  }
+  liveDone = Math.max(liveDone, n - 2);
+  clear(tctx);
+  tctx.setTransform(scale, 0, 0, scale, 0, 0);
+  inkStyle(tctx, cur);
+  const tail = [tailStart(p), p[n - 1], ...predicted];
+  paint(tctx, pr ? pressureRuns(cur, tail) : curvePath({ points: tail }));
 }
 
-live.addEventListener('pointerdown', e => {
-  if (activePointer !== null || !canDraw(e)) return;
-  activePointer = e.pointerId;
-  live.setPointerCapture(e.pointerId);
-  const pt = toPage(e);
-  if (tool === 'eraser') {
+function begin(id, x, y, pressure, eraseButton) {
+  if (activePointer !== null) return false;
+  activePointer = id;
+  rect = live.getBoundingClientRect();
+  const pt = toPage(x, y, round2(pressure));
+  if (tool === 'eraser' || eraseButton) {
     snapshot();
     erasing = true;
     eraseStartLen = page().strokes.length;
     eraseAt(pt);
-    return;
+    return true;
   }
-  cur = { tool, color, width: tool === 'hl' ? size * 5 : size, points: [pt] };
-  drawLive();
-});
-live.addEventListener('pointermove', e => {
-  if (e.pointerId !== activePointer) return;
-  for (const ev of e.getCoalescedEvents?.() ?? [e]) {
-    const pt = toPage(ev);
-    if (erasing) eraseAt(pt); else cur.points.push(pt);
+  cur = { tool, color, width: tool === 'hl' ? size * 5 : tool === 'ballpoint' ? size * 0.8 : size, points: [pt] };
+  predicted = [];
+  liveDone = 0;
+  wet.style.opacity = tool === 'hl' ? 0.35 : 1;
+  requestLive();
+  return true;
+}
+// samples / pred: [[clientX, clientY, pressure], ...]
+function move(id, samples, pred = []) {
+  if (id !== activePointer) return;
+  for (const [x, y, pr] of samples) {
+    if (erasing) { eraseAt(toPage(x, y, 0)); continue; }
+    const last = cur.points.at(-1);
+    const pt = toPage(x, y, round2(last[2] + 0.35 * (pr - last[2]))); // ease pressure so width doesn't flicker
+    if (Math.hypot(pt[0] - last[0], pt[1] - last[1]) >= 0.4) cur.points.push(pt); // skip sub-pixel jitter
   }
-  if (cur) drawLive();
-});
-function endStroke(e) {
-  if (e.pointerId !== activePointer) return;
+  if (!cur) return;
+  predicted = pred.map(([x, y]) => toPage(x, y, cur.points.at(-1)[2]));
+  requestLive();
+}
+function end(id) {
+  if (id !== activePointer) return;
   activePointer = null;
   if (erasing) {
     erasing = false;
@@ -244,28 +314,50 @@ function endStroke(e) {
     else scheduleSave();
     return;
   }
+  cancelAnimationFrame(frame);
+  frame = 0;
   snapshot();
   page().strokes.push(cur);
   ictx.setTransform(scale, 0, 0, scale, 0, 0);
   drawStroke(ictx, cur);
   cur = null;
-  lctx.setTransform(1, 0, 0, 1, 0, 0);
-  lctx.clearRect(0, 0, live.width, live.height);
+  clearLive();
   scheduleSave();
 }
-live.addEventListener('pointerup', endStroke);
-live.addEventListener('pointercancel', endStroke);
-// Stop iOS from scrolling / showing the magnifier while the Pencil (or finger, in finger mode) draws.
-for (const type of ['touchstart', 'touchmove']) {
-  live.addEventListener(type, e => {
-    if (fingerDraw || [...e.touches].some(t => t.touchType === 'stylus')) e.preventDefault();
-  }, { passive: false });
+
+// Pointer events: mouse, Windows/Android pens (incl. the eraser end), fingers in finger mode.
+const sample = e => [e.clientX, e.clientY, e.pointerType === 'pen' ? e.pressure : 0.5];
+live.addEventListener('pointerdown', e => {
+  if (canDraw(e) && begin('p' + e.pointerId, ...sample(e), (e.buttons & 32) !== 0)) live.setPointerCapture(e.pointerId);
+});
+live.addEventListener('pointermove', e => {
+  if ('p' + e.pointerId !== activePointer) return;
+  const co = e.getCoalescedEvents?.(); // every hardware sample, not just one per frame
+  move(activePointer, (co?.length ? co : [e]).map(sample), (e.getPredictedEvents?.() ?? []).map(sample));
+});
+for (const type of ['pointerup', 'pointercancel']) live.addEventListener(type, e => end('p' + e.pointerId));
+
+// Touch events: the Apple Pencil on iPad, and blocking scroll / the magnifier while drawing.
+const stylusIn = list => [...list].find(t => t.touchType === 'stylus');
+live.addEventListener('touchstart', e => {
+  if (fingerDraw || stylusIn(e.touches)) e.preventDefault();
+  const t = iosStylus && stylusIn(e.changedTouches);
+  if (t) begin('t' + t.identifier, t.clientX, t.clientY, t.force, false);
+}, { passive: false });
+live.addEventListener('touchmove', e => {
+  if (fingerDraw || stylusIn(e.touches)) e.preventDefault();
+  const t = [...e.changedTouches].find(t => 't' + t.identifier === activePointer);
+  if (t) move(activePointer, [[t.clientX, t.clientY, t.force]]);
+}, { passive: false });
+for (const type of ['touchend', 'touchcancel']) {
+  live.addEventListener(type, e => { for (const t of e.changedTouches) end('t' + t.identifier); });
 }
 
 // ---------- toolbar ----------
 for (const b of document.querySelectorAll('[data-tool]')) {
   b.onclick = () => {
     tool = b.dataset.tool;
+    if (tool !== 'eraser') lastInk = tool;
     document.querySelectorAll('[data-tool]').forEach(x => x.setAttribute('aria-pressed', x === b));
   };
 }
@@ -277,7 +369,7 @@ for (const c of COLORS) {
   b.setAttribute('aria-pressed', c === color);
   b.onclick = () => {
     color = c;
-    if (tool === 'eraser') $('[data-tool="pen"]').click();
+    if (tool === 'eraser') $(`[data-tool="${lastInk}"]`).click();
     document.querySelectorAll('.swatch').forEach(x => x.setAttribute('aria-pressed', x === b));
   };
   $('#colors').append(b);
