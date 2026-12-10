@@ -1,0 +1,26 @@
+# Builds the iPad app on a Mac runner and uploads an unsigned .ipa (sign it with your Apple ID
+# to install; see README).
+name: iPad app
+on:
+  push:
+    paths: ['ios/**', '.github/workflows/ios.yml']
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - name: Build unsigned app
+        working-directory: ios
+        run: |
+          xcodegen generate
+          xcodebuild -project OpenNotes.xcodeproj -target OpenNotes -configuration Release -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+          mkdir Payload
+          cp -R build/Release-iphoneos/OpenNotes.app Payload/
+          zip -qr OpenNotes-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenNotes-unsigned-ipa
+          path: ios/OpenNotes-unsigned.ipa

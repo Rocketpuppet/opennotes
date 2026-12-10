@@ -57,6 +57,7 @@ const newNotebook = (name, pages = [{ strokes: [] }]) =>
 
 // ---------- library ----------
 async function showLibrary() {
+  endPlacing();
   flushSave();
   nb = null;
   $('#editor').hidden = true;
@@ -104,6 +105,7 @@ function openNotebook(n) {
   goPage(0);
 }
 function goPage(i) {
+  endPlacing();
   pageIdx = Math.max(0, Math.min(nb.pages.length - 1, i));
   undoStack = []; redoStack = [];
   $('#pageNo').textContent = `${pageIdx + 1} / ${nb.pages.length}`;
@@ -127,23 +129,29 @@ function render() {
   renderPage(ictx, page(), nb.paper, render);
 }
 
-const bgCache = new WeakMap();
-function bgImage(p) {
-  let img = bgCache.get(p);
-  if (!img) { img = new Image(); img.src = p.bg; bgCache.set(p, img); }
+// Decoded images for PDF page backgrounds and inserted pictures (items with tool 'image').
+const imgCache = new WeakMap();
+function imgOf(o, src) {
+  let img = imgCache.get(o);
+  if (!img) { img = new Image(); img.src = src; imgCache.set(o, img); }
   return img;
 }
-// Draws a page; if its PDF background is still loading, calls onReady once it has.
+const pageImages = p => [...(p.bg ? [imgOf(p, p.bg)] : []), ...p.strokes.filter(s => s.tool === 'image').map(s => imgOf(s, s.src))];
+function drawImg(c, img, x, y, w, h, onReady) {
+  if (!img.complete) img.onload = () => onReady?.();
+  else if (img.naturalWidth) c.drawImage(img, x, y, w, h); // skip broken images instead of throwing
+}
+// Draws a page; if an image on it is still loading, calls onReady once it has.
 function renderPage(c, p, paper, onReady) {
   const h = pageH(p);
   c.fillStyle = '#fff';
   c.fillRect(0, 0, W, h);
-  if (p.bg) {
-    const img = bgImage(p);
-    if (img.complete) c.drawImage(img, 0, 0, W, h);
-    else img.onload = () => onReady?.();
-  } else drawPaper(c, paper, h);
-  for (const s of p.strokes) drawStroke(c, s);
+  if (p.bg) drawImg(c, imgOf(p, p.bg), 0, 0, W, h, onReady);
+  else drawPaper(c, paper, h);
+  for (const s of p.strokes) {
+    if (s.tool === 'image') drawImg(c, imgOf(s, s.src), s.x, s.y, s.w, s.h, onReady);
+    else drawStroke(c, s);
+  }
 }
 
 function drawPaper(c, paper, h) {
@@ -229,6 +237,9 @@ const iosStylus = typeof Touch !== 'undefined' && 'touchType' in Touch.prototype
 const canDraw = e => (e.pointerType === 'pen' && !iosStylus) || (e.pointerType === 'mouse' && e.button === 0) || (e.pointerType === 'touch' && fingerDraw);
 const round2 = v => Math.round(v * 100) / 100;
 let rect = null, predicted = [], frame = 0, liveDone = 0, renderFrame = 0;
+let tipBox = null; // device-pixel area the tip layer last drew into: only that is cleared each frame
+let vel = [0, 0], lastPos = null, lastT = 0; // pen velocity (page units / ms) for predicting the tip
+const PREDICT_MS = 12, PREDICT_MAX = 20; // draw ~1 frame ahead of the pen, never far
 function toPage(x, y, pressure) { // rect is read once per stroke: the page can't scroll mid-stroke
   return [Math.round((x - rect.left) / rect.width * W * 10) / 10,
     Math.round((y - rect.top) / rect.height * pageH(page()) * 10) / 10, pressure];
@@ -236,14 +247,14 @@ function toPage(x, y, pressure) { // rect is read once per stroke: the page can'
 function snapshot() { undoStack.push(page().strokes.slice()); redoStack = []; }
 function eraseAt(pt) {
   const before = page().strokes.length;
-  page().strokes = page().strokes.filter(s => !strokeHit(s, pt[0], pt[1], size * 3 + 6));
+  page().strokes = page().strokes.filter(s => s.tool === 'image' || !strokeHit(s, pt[0], pt[1], size * 3 + 6)); // the eraser leaves pictures alone
   if (page().strokes.length !== before) renderFrame ||= requestAnimationFrame(() => { renderFrame = 0; render(); }); // one repaint per frame
 }
 function clear(c) {
   c.setTransform(1, 0, 0, 1, 0, 0);
   c.clearRect(0, 0, c.canvas.width, c.canvas.height);
 }
-const clearLive = () => { clear(lctx); clear(tctx); };
+const clearLive = () => { clear(lctx); clear(tctx); tipBox = null; };
 // Draw at most once per display frame, however fast samples arrive. Work per frame stays
 // constant however long the stroke gets: finished curve pieces are drawn once onto the live
 // layer, and only the short unfinished end (plus predicted points) is redrawn on the tip layer.
@@ -266,10 +277,14 @@ function drawLive() {
     }
   }
   liveDone = Math.max(liveDone, n - 2);
-  clear(tctx);
+  tctx.setTransform(1, 0, 0, 1, 0, 0);
+  if (tipBox) tctx.clearRect(...tipBox); else clear(tctx);
+  const tail = [tailStart(p), p[n - 1], ...predicted];
+  const xs = tail.map(q => q[0]), ys = tail.map(q => q[1]), pad = cur.width * 1.6 + 2;
+  const x0 = Math.min(...xs) - pad, y0 = Math.min(...ys) - pad;
+  tipBox = [x0 * scale, y0 * scale, (Math.max(...xs) + pad - x0) * scale, (Math.max(...ys) + pad - y0) * scale];
   tctx.setTransform(scale, 0, 0, scale, 0, 0);
   inkStyle(tctx, cur);
-  const tail = [tailStart(p), p[n - 1], ...predicted];
   paint(tctx, pr ? pressureRuns(cur, tail) : curvePath({ points: tail }));
 }
 
@@ -288,12 +303,14 @@ function begin(id, x, y, pressure, eraseButton) {
   cur = { tool, color, width: tool === 'hl' ? size * 5 : tool === 'ballpoint' ? size * 0.8 : size, points: [pt] };
   predicted = [];
   liveDone = 0;
+  vel = [0, 0];
+  lastPos = null;
   wet.style.opacity = tool === 'hl' ? 0.35 : 1;
   requestLive();
   return true;
 }
-// samples / pred: [[clientX, clientY, pressure], ...]
-function move(id, samples, pred = []) {
+// samples / pred: [[clientX, clientY, pressure], ...]; t: event time in ms
+function move(id, samples, pred, t) {
   if (id !== activePointer) return;
   for (const [x, y, pr] of samples) {
     if (erasing) { eraseAt(toPage(x, y, 0)); continue; }
@@ -302,7 +319,15 @@ function move(id, samples, pred = []) {
     if (Math.hypot(pt[0] - last[0], pt[1] - last[1]) >= 0.4) cur.points.push(pt); // skip sub-pixel jitter
   }
   if (!cur) return;
-  predicted = pred.map(([x, y]) => toPage(x, y, cur.points.at(-1)[2]));
+  const last = cur.points.at(-1), dt = t - lastT;
+  if (pred.length) predicted = pred.map(([x, y]) => toPage(x, y, last[2]));
+  else { // Safari has no predicted events: extrapolate from smoothed velocity
+    if (lastPos && dt > 0 && dt < 50) vel = [0.6 * (last[0] - lastPos[0]) / dt + 0.4 * vel[0], 0.6 * (last[1] - lastPos[1]) / dt + 0.4 * vel[1]];
+    const ax = vel[0] * PREDICT_MS, ay = vel[1] * PREDICT_MS, k = Math.min(1, PREDICT_MAX / (Math.hypot(ax, ay) || 1));
+    predicted = [[last[0] + ax * k, last[1] + ay * k, last[2]]];
+  }
+  lastPos = last;
+  lastT = t;
   requestLive();
 }
 function end(id) {
@@ -333,7 +358,7 @@ live.addEventListener('pointerdown', e => {
 live.addEventListener('pointermove', e => {
   if ('p' + e.pointerId !== activePointer) return;
   const co = e.getCoalescedEvents?.(); // every hardware sample, not just one per frame
-  move(activePointer, (co?.length ? co : [e]).map(sample), (e.getPredictedEvents?.() ?? []).map(sample));
+  move(activePointer, (co?.length ? co : [e]).map(sample), (e.getPredictedEvents?.() ?? []).map(sample), e.timeStamp);
 });
 for (const type of ['pointerup', 'pointercancel']) live.addEventListener(type, e => end('p' + e.pointerId));
 
@@ -347,11 +372,25 @@ live.addEventListener('touchstart', e => {
 live.addEventListener('touchmove', e => {
   if (fingerDraw || stylusIn(e.touches)) e.preventDefault();
   const t = [...e.changedTouches].find(t => 't' + t.identifier === activePointer);
-  if (t) move(activePointer, [[t.clientX, t.clientY, t.force]]);
+  if (t) move(activePointer, [[t.clientX, t.clientY, t.force]], [], e.timeStamp);
 }, { passive: false });
 for (const type of ['touchend', 'touchcancel']) {
   live.addEventListener(type, e => { for (const t of e.changedTouches) end('t' + t.identifier); });
 }
+
+// Apple Pencil Pro squeeze, sent by the native iPad app (ios/): erase while squeezing,
+// then go back to the tool in use before.
+let toolBeforeSqueeze = null;
+window.opennotesSqueeze = phase => {
+  if (!nb) return;
+  if (phase === 'began' && toolBeforeSqueeze === null) {
+    toolBeforeSqueeze = tool;
+    $('[data-tool="eraser"]').click();
+  } else if (phase === 'ended' && toolBeforeSqueeze !== null) {
+    $(`[data-tool="${toolBeforeSqueeze}"]`).click();
+    toolBeforeSqueeze = null;
+  }
+};
 
 // ---------- toolbar ----------
 for (const b of document.querySelectorAll('[data-tool]')) {
@@ -418,7 +457,7 @@ $('#export').onclick = async () => {
   const out = $('#print');
   out.replaceChildren();
   for (const p of nb.pages) {
-    if (p.bg) await bgImage(p).decode().catch(() => {});
+    await Promise.all(pageImages(p).map(img => img.decode().catch(() => {})));
     const c = document.createElement('canvas');
     c.width = W; c.height = pageH(p);
     renderPage(c.getContext('2d'), p, nb.paper);
@@ -426,15 +465,13 @@ $('#export').onclick = async () => {
   }
   const old = document.title;
   document.title = nb.name; // becomes the suggested PDF file name
-  window.print();
+  if (window.webkit?.messageHandlers?.print) window.webkit.messageHandlers.print.postMessage(nb.name); // native iPad app
+  else window.print();
   document.title = old;
 };
 
-// ---------- import a PDF (lecture slides, worksheets) as a new notebook ----------
-$('#pdfIn').onchange = async e => {
-  const file = e.target.files[0];
-  e.target.value = '';
-  if (!file) return;
+// ---------- PDFs (lecture slides, worksheets) and pictures ----------
+async function pdfPages(file) {
   const status = $('#status');
   try {
     status.textContent = 'Loading PDF reader…';
@@ -452,15 +489,104 @@ $('#pdfIn').onchange = async e => {
       await pg.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
       pages.push({ h: Math.round(W * vp.height / vp.width), bg: c.toDataURL('image/jpeg', 0.85), strokes: [] });
     }
-    const n = newNotebook(file.name.replace(/\.pdf$/i, ''), pages);
-    await store.put(n);
+    return pages;
+  } finally {
     status.textContent = '';
+  }
+}
+const pickedFile = e => { const f = e.target.files[0]; e.target.value = ''; return f; };
+$('#pdfIn').onchange = async e => {
+  const file = pickedFile(e);
+  if (!file) return;
+  try {
+    const n = newNotebook(file.name.replace(/\.pdf$/i, ''), await pdfPages(file));
+    await store.put(n);
     openNotebook(n);
   } catch (err) {
-    status.textContent = '';
     alert('Could not import that PDF: ' + err.message);
   }
 };
+$('#addPdfIn').onchange = async e => {
+  const file = pickedFile(e), target = nb;
+  if (!file) return;
+  try {
+    const pages = await pdfPages(file);
+    const at = nb === target ? pageIdx + 1 : target.pages.length; // the user may have left the notebook meanwhile
+    target.pages.splice(at, 0, ...pages);
+    target.updated = Date.now();
+    await store.put(target);
+    if (nb === target) goPage(at);
+  } catch (err) {
+    alert('Could not add that PDF: ' + err.message);
+  }
+};
+
+// Pictures are page items ({ tool: 'image', src, x, y, w, h }) kept with the strokes, so undo,
+// redo, saving and export already handle them. A new picture can be dragged and resized
+// until "Place" is tapped.
+// shortcut: a placed picture can't be moved again (only undone), add selection if users ask.
+let placing = null, drag = null;
+const place = $('#place');
+async function shrinkImage(file) { // longest side at most 1600 px keeps notebooks small
+  const img = new Image(), url = URL.createObjectURL(file);
+  try { img.src = url; await img.decode(); } finally { URL.revokeObjectURL(url); }
+  const k = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(img.naturalWidth * k));
+  c.height = Math.max(1, Math.round(img.naturalHeight * k));
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+  return { src: c.toDataURL(file.type === 'image/png' ? 'image/png' : 'image/jpeg', 0.85), ratio: c.height / c.width };
+}
+function showPlace() {
+  const k = pageEl.clientWidth / W;
+  Object.assign(place.style, { left: placing.x * k + 'px', top: placing.y * k + 'px', width: placing.w * k + 'px', height: placing.h * k + 'px' });
+}
+function endPlacing() { placing = drag = null; place.hidden = true; }
+$('#imageIn').onchange = async e => {
+  const file = pickedFile(e);
+  if (!file) return;
+  try {
+    const { src, ratio } = await shrinkImage(file);
+    const h = pageH(page()), sr = $('#scroller').getBoundingClientRect(), pr = pageEl.getBoundingClientRect();
+    let w = W * 0.5;
+    if (w * ratio > h * 0.6) w = h * 0.6 / ratio;
+    const cy = ((sr.top + sr.bottom) / 2 - pr.top) / pr.height * h; // middle of what's on screen
+    placing = { tool: 'image', src, w, h: w * ratio, x: (W - w) / 2, y: Math.max(0, Math.min(h - w * ratio, cy - w * ratio / 2)) };
+    place.querySelector('img').src = src;
+    place.hidden = false;
+    showPlace();
+  } catch (err) {
+    alert('Could not add that image: ' + err.message);
+  }
+};
+place.addEventListener('pointerdown', e => {
+  if (e.target.closest('button')) return;
+  e.preventDefault();
+  place.setPointerCapture(e.pointerId);
+  drag = { id: e.pointerId, resize: e.target.classList.contains('handle'), x: e.clientX, y: e.clientY, start: { ...placing } };
+});
+place.addEventListener('pointermove', e => {
+  if (drag?.id !== e.pointerId) return;
+  const k = W / pageEl.clientWidth, dx = (e.clientX - drag.x) * k, dy = (e.clientY - drag.y) * k, o = drag.start;
+  if (drag.resize) {
+    placing.w = Math.max(60, o.w + dx);
+    placing.h = placing.w * o.h / o.w;
+  } else {
+    placing.x = o.x + dx;
+    placing.y = o.y + dy;
+  }
+  showPlace();
+});
+for (const type of ['pointerup', 'pointercancel']) place.addEventListener(type, () => { drag = null; });
+$('#placeOk').onclick = () => {
+  const { src, x, y, w, h } = placing, r = v => Math.round(v * 10) / 10;
+  snapshot();
+  page().strokes.push({ tool: 'image', src, x: r(x), y: r(y), w: r(w), h: r(h) });
+  endPlacing();
+  render();
+  scheduleSave();
+};
+$('#placeCancel').onclick = endPlacing;
 
 // ---------- backup / restore (all notebooks as one JSON file) ----------
 $('#backup').onclick = async () => {
@@ -473,7 +599,9 @@ $('#backup').onclick = async () => {
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 };
 const validNotebook = n => n && typeof n.id === 'string' && typeof n.name === 'string' && Array.isArray(n.pages) &&
-  n.pages.every(p => p && Array.isArray(p.strokes) && (p.bg === undefined || (typeof p.bg === 'string' && p.bg.startsWith('data:image/'))));
+  n.pages.every(p => p && Array.isArray(p.strokes) && (p.bg === undefined || isDataImage(p.bg)) &&
+    p.strokes.every(s => s && (s.tool !== 'image' || isDataImage(s.src))));
+const isDataImage = v => typeof v === 'string' && v.startsWith('data:image/');
 $('#restoreIn').onchange = async e => {
   const file = e.target.files[0];
   e.target.value = '';

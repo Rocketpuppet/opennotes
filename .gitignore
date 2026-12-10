@@ -1,1 +1,4 @@
 .claude/
+ios/build/
+ios/OpenNotes.xcodeproj/
+ios/OpenNotes/Info.plist
