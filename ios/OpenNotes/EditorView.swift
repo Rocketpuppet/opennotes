@@ -129,7 +129,6 @@ struct EditorView: View {
 /// Floating tool palette: tools, ink colours and line widths.
 struct ToolPalette: View {
     @ObservedObject var c: CanvasController
-    private let widths: [CGFloat] = [1.5, 3, 6]
     private let colorNames = ["Black", "Blue", "Red", "Green", "Purple", "Orange"]
 
     var body: some View {
@@ -160,26 +159,31 @@ struct ToolPalette: View {
                         .frame(width: 28, height: 28)
                         .padding(4)
                         .overlay(Circle().strokeBorder(selected ? Color.accentColor : Color.clear, lineWidth: 3))
-                        .frame(width: 42, height: 46)
+                        .frame(width: 38, height: 46)
                 }
                 .buttonStyle(PressableStyle())
                 .accessibilityLabel(colorNames[i])
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
+            ColorPicker("Custom colour", selection: Binding(
+                get: { Color(uiColor: c.color) },
+                set: { picked in
+                    c.color = UIColor(picked)
+                    if c.tool == .eraser || c.tool == .lasso { c.tool = .pen }
+                }), supportsOpacity: false)
+                .labelsHidden()
+                .frame(width: 38, height: 46)
             Divider().frame(height: 30).padding(.horizontal, 6)
-            ForEach(widths, id: \.self) { w in
-                let selected = c.width == w
-                Button { c.width = w } label: {
-                    Circle()
-                        .fill(selected ? Color.accentColor : Color.primary)
-                        .frame(width: 5 + w * 2.2, height: 5 + w * 2.2)
-                        .frame(width: 38, height: 46)
-                        .background(selected ? Color.accentColor.opacity(0.15) : Color.clear, in: Capsule())
-                }
-                .buttonStyle(PressableStyle())
-                .accessibilityLabel(w == widths[0] ? "Fine" : w == widths[1] ? "Medium" : "Bold")
-                .accessibilityAddTraits(selected ? .isSelected : [])
-            }
+            // Thickness: preview dot (real size, current colour) and a slider.
+            Circle()
+                .fill(Color(uiColor: c.color))
+                .frame(width: min(30, c.width * 2), height: min(30, c.width * 2))
+                .frame(width: 32, height: 46)
+                .accessibilityHidden(true)
+            Slider(value: $c.width, in: 0.5...15)
+                .frame(minWidth: 70, maxWidth: 150) // shrinks on smaller iPads so the palette fits
+                .accessibilityLabel("Thickness")
+                .padding(.trailing, 6)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
@@ -188,7 +192,6 @@ struct ToolPalette: View {
         .shadow(color: .black.opacity(0.15), radius: 14, y: 5)
         .animation(.spring(response: 0.3, dampingFraction: 0.7), value: c.tool)
         .animation(.spring(response: 0.3, dampingFraction: 0.7), value: c.color)
-        .animation(.spring(response: 0.3, dampingFraction: 0.7), value: c.width)
     }
 }
 

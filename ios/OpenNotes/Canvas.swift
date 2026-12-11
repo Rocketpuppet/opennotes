@@ -88,6 +88,7 @@ final class CanvasController: NSObject, ObservableObject, PKCanvasViewDelegate, 
     @Published var errorMessage: String?
 
     let canvas = NotesCanvasView()
+    let container = UIView() // grey desk behind the pages; the canvas itself must stay transparent
     private let store: NotebookStore
     private let background: PageBackgroundView
     private let overlay = UIView() // holds a picture while it's being placed
@@ -105,9 +106,15 @@ final class CanvasController: NSObject, ObservableObject, PKCanvasViewDelegate, 
         canvas.drawing = store.drawing(for: notebook.id)
         canvas.delegate = self
         canvas.drawingPolicy = .pencilOnly          // palm rejection: Pencil draws, fingers scroll and zoom
-        canvas.overrideUserInterfaceStyle = .light  // paper stays white and ink colours stay true in Dark Mode
-        canvas.backgroundColor = .systemGray5
-        canvas.isOpaque = true
+        container.overrideUserInterfaceStyle = .light // paper stays white and ink colours stay true in Dark Mode
+        container.backgroundColor = .systemGray5
+        canvas.frame = container.bounds
+        canvas.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        container.addSubview(canvas)
+        // PencilKit paints its background colour over everything under the ink, so it must be
+        // clear for the page backgrounds (paper, PDFs, pictures) behind it to show.
+        canvas.backgroundColor = .clear
+        canvas.isOpaque = false
         canvas.alwaysBounceVertical = true
         canvas.showsHorizontalScrollIndicator = false
         canvas.contentInset = UIEdgeInsets(top: 72, left: 0, bottom: 40, right: 0) // room for the tool palette
@@ -401,6 +408,6 @@ final class CanvasController: NSObject, ObservableObject, PKCanvasViewDelegate, 
 
 struct CanvasRepresentable: UIViewRepresentable {
     let controller: CanvasController
-    func makeUIView(context: Context) -> NotesCanvasView { controller.canvas }
-    func updateUIView(_ uiView: NotesCanvasView, context: Context) {}
+    func makeUIView(context: Context) -> UIView { controller.container }
+    func updateUIView(_ uiView: UIView, context: Context) {}
 }
