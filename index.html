@@ -16,7 +16,10 @@
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: #1f2430; }
+  body { -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; } /* app, not document: no text selection on controls */
   button, select, .btn { font: inherit; font-size: 15px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; background: #fff; color: inherit; cursor: pointer; min-height: 40px; }
+  button, .btn { touch-action: manipulation; transition: transform .12s; }
+  button:active, .btn:active { transform: scale(.95); }
   button[aria-pressed="true"] { background: var(--accent); color: #fff; border-color: var(--accent); }
   button:focus-visible, select:focus-visible, .btn:focus-within { outline: 3px solid #a5b4fc; outline-offset: 1px; }
   .danger { color: #b91c1c; }

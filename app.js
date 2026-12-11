@@ -237,9 +237,6 @@ const iosStylus = typeof Touch !== 'undefined' && 'touchType' in Touch.prototype
 const canDraw = e => (e.pointerType === 'pen' && !iosStylus) || (e.pointerType === 'mouse' && e.button === 0) || (e.pointerType === 'touch' && fingerDraw);
 const round2 = v => Math.round(v * 100) / 100;
 let rect = null, predicted = [], frame = 0, liveDone = 0, renderFrame = 0;
-let tipBox = null; // device-pixel area the tip layer last drew into: only that is cleared each frame
-let vel = [0, 0], lastPos = null, lastT = 0; // pen velocity (page units / ms) for predicting the tip
-const PREDICT_MS = 12, PREDICT_MAX = 20; // draw ~1 frame ahead of the pen, never far
 function toPage(x, y, pressure) { // rect is read once per stroke: the page can't scroll mid-stroke
   return [Math.round((x - rect.left) / rect.width * W * 10) / 10,
     Math.round((y - rect.top) / rect.height * pageH(page()) * 10) / 10, pressure];
@@ -254,7 +251,7 @@ function clear(c) {
   c.setTransform(1, 0, 0, 1, 0, 0);
   c.clearRect(0, 0, c.canvas.width, c.canvas.height);
 }
-const clearLive = () => { clear(lctx); clear(tctx); tipBox = null; };
+const clearLive = () => { clear(lctx); clear(tctx); };
 // Draw at most once per display frame, however fast samples arrive. Work per frame stays
 // constant however long the stroke gets: finished curve pieces are drawn once onto the live
 // layer, and only the short unfinished end (plus predicted points) is redrawn on the tip layer.
@@ -277,14 +274,10 @@ function drawLive() {
     }
   }
   liveDone = Math.max(liveDone, n - 2);
-  tctx.setTransform(1, 0, 0, 1, 0, 0);
-  if (tipBox) tctx.clearRect(...tipBox); else clear(tctx);
-  const tail = [tailStart(p), p[n - 1], ...predicted];
-  const xs = tail.map(q => q[0]), ys = tail.map(q => q[1]), pad = cur.width * 1.6 + 2;
-  const x0 = Math.min(...xs) - pad, y0 = Math.min(...ys) - pad;
-  tipBox = [x0 * scale, y0 * scale, (Math.max(...xs) + pad - x0) * scale, (Math.max(...ys) + pad - y0) * scale];
+  clear(tctx);
   tctx.setTransform(scale, 0, 0, scale, 0, 0);
   inkStyle(tctx, cur);
+  const tail = [tailStart(p), p[n - 1], ...predicted];
   paint(tctx, pr ? pressureRuns(cur, tail) : curvePath({ points: tail }));
 }
 
@@ -303,14 +296,12 @@ function begin(id, x, y, pressure, eraseButton) {
   cur = { tool, color, width: tool === 'hl' ? size * 5 : tool === 'ballpoint' ? size * 0.8 : size, points: [pt] };
   predicted = [];
   liveDone = 0;
-  vel = [0, 0];
-  lastPos = null;
   wet.style.opacity = tool === 'hl' ? 0.35 : 1;
   requestLive();
   return true;
 }
-// samples / pred: [[clientX, clientY, pressure], ...]; t: event time in ms
-function move(id, samples, pred, t) {
+// samples / pred: [[clientX, clientY, pressure], ...]
+function move(id, samples, pred = []) {
   if (id !== activePointer) return;
   for (const [x, y, pr] of samples) {
     if (erasing) { eraseAt(toPage(x, y, 0)); continue; }
@@ -319,15 +310,7 @@ function move(id, samples, pred, t) {
     if (Math.hypot(pt[0] - last[0], pt[1] - last[1]) >= 0.4) cur.points.push(pt); // skip sub-pixel jitter
   }
   if (!cur) return;
-  const last = cur.points.at(-1), dt = t - lastT;
-  if (pred.length) predicted = pred.map(([x, y]) => toPage(x, y, last[2]));
-  else { // Safari has no predicted events: extrapolate from smoothed velocity
-    if (lastPos && dt > 0 && dt < 50) vel = [0.6 * (last[0] - lastPos[0]) / dt + 0.4 * vel[0], 0.6 * (last[1] - lastPos[1]) / dt + 0.4 * vel[1]];
-    const ax = vel[0] * PREDICT_MS, ay = vel[1] * PREDICT_MS, k = Math.min(1, PREDICT_MAX / (Math.hypot(ax, ay) || 1));
-    predicted = [[last[0] + ax * k, last[1] + ay * k, last[2]]];
-  }
-  lastPos = last;
-  lastT = t;
+  predicted = pred.map(([x, y]) => toPage(x, y, cur.points.at(-1)[2]));
   requestLive();
 }
 function end(id) {
@@ -358,7 +341,7 @@ live.addEventListener('pointerdown', e => {
 live.addEventListener('pointermove', e => {
   if ('p' + e.pointerId !== activePointer) return;
   const co = e.getCoalescedEvents?.(); // every hardware sample, not just one per frame
-  move(activePointer, (co?.length ? co : [e]).map(sample), (e.getPredictedEvents?.() ?? []).map(sample), e.timeStamp);
+  move(activePointer, (co?.length ? co : [e]).map(sample), (e.getPredictedEvents?.() ?? []).map(sample));
 });
 for (const type of ['pointerup', 'pointercancel']) live.addEventListener(type, e => end('p' + e.pointerId));
 
@@ -372,25 +355,11 @@ live.addEventListener('touchstart', e => {
 live.addEventListener('touchmove', e => {
   if (fingerDraw || stylusIn(e.touches)) e.preventDefault();
   const t = [...e.changedTouches].find(t => 't' + t.identifier === activePointer);
-  if (t) move(activePointer, [[t.clientX, t.clientY, t.force]], [], e.timeStamp);
+  if (t) move(activePointer, [[t.clientX, t.clientY, t.force]]);
 }, { passive: false });
 for (const type of ['touchend', 'touchcancel']) {
   live.addEventListener(type, e => { for (const t of e.changedTouches) end('t' + t.identifier); });
 }
-
-// Apple Pencil Pro squeeze, sent by the native iPad app (ios/): erase while squeezing,
-// then go back to the tool in use before.
-let toolBeforeSqueeze = null;
-window.opennotesSqueeze = phase => {
-  if (!nb) return;
-  if (phase === 'began' && toolBeforeSqueeze === null) {
-    toolBeforeSqueeze = tool;
-    $('[data-tool="eraser"]').click();
-  } else if (phase === 'ended' && toolBeforeSqueeze !== null) {
-    $(`[data-tool="${toolBeforeSqueeze}"]`).click();
-    toolBeforeSqueeze = null;
-  }
-};
 
 // ---------- toolbar ----------
 for (const b of document.querySelectorAll('[data-tool]')) {
@@ -465,8 +434,7 @@ $('#export').onclick = async () => {
   }
   const old = document.title;
   document.title = nb.name; // becomes the suggested PDF file name
-  if (window.webkit?.messageHandlers?.print) window.webkit.messageHandlers.print.postMessage(nb.name); // native iPad app
-  else window.print();
+  window.print();
   document.title = old;
 };
 

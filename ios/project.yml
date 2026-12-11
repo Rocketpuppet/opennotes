@@ -2,7 +2,7 @@
 name: OpenNotes
 options:
   deploymentTarget:
-    iOS: "15.0"
+    iOS: "17.0" # PencilKit monoline pen; Pencil Pro squeeze needs 17.5 and is checked at runtime
 targets:
   OpenNotes:
     type: application
@@ -11,9 +11,9 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.rocketpuppet.opennotes
-        TARGETED_DEVICE_FAMILY: "1,2"
-        MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "2"
+        MARKETING_VERSION: "2.0"
+        CURRENT_PROJECT_VERSION: "2"
         SWIFT_VERSION: "5.0"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
@@ -21,8 +21,7 @@ targets:
       properties:
         CFBundleDisplayName: OpenNotes
         UILaunchScreen: {}
-        WKAppBoundDomains: [rocketpuppet.github.io]
-        UISupportedInterfaceOrientations:
-          [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UIFileSharingEnabled: true          # notebooks show up in the Files app (On My iPad > OpenNotes)
+        LSSupportsOpeningDocumentsInPlace: true
         UISupportedInterfaceOrientations~ipad:
           [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
