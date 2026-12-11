@@ -58,7 +58,7 @@ enum NotesError: LocalizedError {
     var errorDescription: String? { "That file could not be opened as a PDF." }
 }
 
-/// Notebooks live in Documents/Notebooks/<id>/ as notebook.json, drawing.data and the PDFs and
+/// Notebooks live in Documents/Notebooks/<id>/ as notebook.json, drawing.data, whiteboard.data and the PDFs and
 /// pictures they use. Documents is shared with the Files app, which doubles as backup.
 @MainActor
 final class NotebookStore: ObservableObject {
@@ -93,13 +93,14 @@ final class NotebookStore: ObservableObject {
         notebooks.removeAll { $0.id == nb.id }
     }
 
-    func drawing(for id: UUID) -> PKDrawing {
-        (try? Data(contentsOf: folder(id).appendingPathComponent("drawing.data"))).flatMap { try? PKDrawing(data: $0) } ?? PKDrawing()
+    /// Ink files: drawing.data (journal) and whiteboard.data.
+    func drawing(for id: UUID, file: String) -> PKDrawing {
+        (try? Data(contentsOf: folder(id).appendingPathComponent(file))).flatMap { try? PKDrawing(data: $0) } ?? PKDrawing()
     }
 
-    func saveDrawing(_ drawing: PKDrawing, for id: UUID) throws {
+    func saveDrawing(_ drawing: PKDrawing, for id: UUID, file: String) throws {
         try fm.createDirectory(at: folder(id), withIntermediateDirectories: true)
-        try drawing.dataRepresentation().write(to: folder(id).appendingPathComponent("drawing.data"), options: .atomic)
+        try drawing.dataRepresentation().write(to: folder(id).appendingPathComponent(file), options: .atomic)
     }
 
     /// Copies a PDF into the notebook's folder and returns one page per PDF page.

@@ -2,7 +2,12 @@ import SwiftUI
 import PhotosUI
 
 struct EditorView: View {
-    @StateObject private var c: CanvasController
+    enum Area: String { case journal = "Journal", whiteboard = "Whiteboard" }
+
+    @StateObject private var c: CanvasController         // the journal
+    @StateObject private var board: WhiteboardController // the whiteboard
+    @State private var area = Area.journal
+    @AppStorage(InkController.stabilizerKey) private var stabilizer = 1
     @Environment(\.scenePhase) private var scenePhase
     @State private var addingPDF = false
     @State private var pickingPhoto = false
@@ -12,15 +17,20 @@ struct EditorView: View {
 
     init(notebook: Notebook, store: NotebookStore) {
         _c = StateObject(wrappedValue: CanvasController(notebook: notebook, store: store))
+        _board = StateObject(wrappedValue: WhiteboardController(notebook: notebook, store: store))
     }
 
+    private var ink: InkController { area == .journal ? c : board }
+
     var body: some View {
-        CanvasRepresentable(controller: c)
+        Group {
+            if area == .journal { CanvasRepresentable(controller: c) } else { CanvasRepresentable(controller: board) }
+        }
             .ignoresSafeArea()
             .overlay(alignment: .top) {
-                ToolPalette(c: c)
+                ToolPalette(c: ink)
                     .padding(.top, 8)
-                    .opacity(c.isPlacing ? 0 : 1)
+                    .opacity(c.isPlacing && area == .journal ? 0 : 1)
             }
             .overlay(alignment: .bottom) {
                 if c.isPlacing { placingBar.transition(.move(edge: .bottom).combined(with: .opacity)) }
@@ -53,52 +63,82 @@ struct EditorView: View {
                 Button("Move or Resize") { c.movePicture(page: menu.page, id: menu.image) }
                 Button("Delete Picture", role: .destructive) { c.deletePicture(page: menu.page, id: menu.image) }
             }
-            .alert("Something Went Wrong", isPresented: Binding(get: { c.errorMessage != nil }, set: { if !$0 { c.errorMessage = nil } })) {
+            .alert("Something Went Wrong", isPresented: Binding(get: { (c.errorMessage ?? board.errorMessage) != nil },
+                                                                set: { if !$0 { c.errorMessage = nil; board.errorMessage = nil } })) {
                 Button("OK", role: .cancel) {}
             } message: {
-                Text(c.errorMessage ?? "")
+                Text(c.errorMessage ?? board.errorMessage ?? "")
+            }
+            .onChange(of: area) { _, _ in
+                c.finishPlacing(keep: false)
+                c.saveNow()
+                board.saveNow()
             }
             .onChange(of: scenePhase) { _, phase in
-                if phase != .active { c.saveNow() }
+                if phase != .active { c.saveNow(); board.saveNow() }
             }
             .onDisappear {
                 c.finishPlacing(keep: false)
                 c.saveNow()
+                board.saveNow()
             }
     }
 
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
-        ToolbarItemGroup(placement: .topBarTrailing) {
-            Button { c.undo() } label: { Image(systemName: "arrow.uturn.backward") }
-                .disabled(!c.canUndo)
-                .accessibilityLabel("Undo")
-            Button { c.redo() } label: { Image(systemName: "arrow.uturn.forward") }
-                .disabled(!c.canRedo)
-                .accessibilityLabel("Redo")
-            Menu {
-                Button { c.addPage() } label: { Label("Add Page", systemImage: "doc.badge.plus") }
-                Button { addingPDF = true } label: { Label("Add PDF…", systemImage: "doc.richtext") }
-                Button { pickingPhoto = true } label: { Label("Add Picture…", systemImage: "photo") }
-            } label: {
-                Image(systemName: "plus.circle.fill").symbolRenderingMode(.hierarchical)
+        ToolbarItem(placement: .principal) {
+            Picker("Area", selection: $area) {
+                Text(Area.journal.rawValue).tag(Area.journal)
+                Text(Area.whiteboard.rawValue).tag(Area.whiteboard)
             }
-            .accessibilityLabel("Add")
-            Menu {
-                Picker(selection: Binding(get: { c.notebook.paper }, set: { c.setPaper($0) })) {
-                    ForEach(Paper.allCases) { Text($0.title).tag($0) }
+            .pickerStyle(.segmented)
+            .frame(width: 260)
+        }
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            Button { ink.undo() } label: { Image(systemName: "arrow.uturn.backward") }
+                .disabled(!ink.canUndo)
+                .accessibilityLabel("Undo")
+            Button { ink.redo() } label: { Image(systemName: "arrow.uturn.forward") }
+                .disabled(!ink.canRedo)
+                .accessibilityLabel("Redo")
+            if area == .journal {
+                Menu {
+                    Button { c.addPage() } label: { Label("Add Page", systemImage: "doc.badge.plus") }
+                    Button { addingPDF = true } label: { Label("Add PDF…", systemImage: "doc.richtext") }
+                    Button { pickingPhoto = true } label: { Label("Add Picture…", systemImage: "photo") }
                 } label: {
-                    Label("Paper", systemImage: "doc.plaintext")
+                    Image(systemName: "plus.circle.fill").symbolRenderingMode(.hierarchical)
                 }
-                Toggle(isOn: $c.fingerDraws) { Label("Draw with Finger", systemImage: "hand.draw") }
-                Button { if let url = c.exportPDF() { shared = SharedFile(url: url) } } label: {
+                .accessibilityLabel("Add")
+            }
+            Menu {
+                if area == .journal {
+                    Picker(selection: Binding(get: { c.notebook.paper }, set: { c.setPaper($0) })) {
+                        ForEach(Paper.allCases) { Text($0.title).tag($0) }
+                    } label: {
+                        Label("Paper", systemImage: "doc.plaintext")
+                    }
+                }
+                Picker(selection: $stabilizer) {
+                    Text("Off").tag(0)
+                    Text("Light").tag(1)
+                    Text("Strong").tag(2)
+                } label: {
+                    Label("Stabilizer", systemImage: "scribble")
+                }
+                Toggle(isOn: Binding(get: { ink.fingerDraws }, set: { ink.fingerDraws = $0 })) {
+                    Label("Draw with Finger", systemImage: "hand.draw")
+                }
+                Button { if let url = ink.exportPDF() { shared = SharedFile(url: url) } } label: {
                     Label("Export PDF", systemImage: "square.and.arrow.up")
                 }
-                Divider()
-                Button(role: .destructive) { pageToDelete = c.currentPage } label: {
-                    Label("Delete This Page", systemImage: "trash")
+                if area == .journal {
+                    Divider()
+                    Button(role: .destructive) { pageToDelete = c.currentPage } label: {
+                        Label("Delete This Page", systemImage: "trash")
+                    }
+                    .disabled(c.notebook.pages.count < 2)
                 }
-                .disabled(c.notebook.pages.count < 2)
             } label: {
                 Image(systemName: "ellipsis.circle")
             }
@@ -128,7 +168,7 @@ struct EditorView: View {
 
 /// Floating tool palette: tools, ink colours and line widths.
 struct ToolPalette: View {
-    @ObservedObject var c: CanvasController
+    @ObservedObject var c: InkController
     private let colorNames = ["Black", "Blue", "Red", "Green", "Purple", "Orange"]
 
     var body: some View {

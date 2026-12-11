@@ -11,6 +11,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: brew install xcodegen
+      - name: Stabilizer self-test
+        working-directory: ios
+        run: swiftc OpenNotes/Stabilizer.swift Tests/main.swift -o stabtest && ./stabtest
       - name: Build unsigned app
         working-directory: ios
         run: |

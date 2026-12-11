@@ -65,56 +65,23 @@ final class PageBackgroundView: UIView {
     }
 }
 
-final class NotesCanvasView: PKCanvasView {
-    var onLayout: (() -> Void)?
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        onLayout?()
-    }
-}
-
-/// Owns the PencilKit canvas for one open notebook and everything done to it.
+/// The journal: pages stacked top to bottom in one PencilKit canvas.
 @MainActor
-final class CanvasController: NSObject, ObservableObject, PKCanvasViewDelegate, UIPencilInteractionDelegate {
+final class CanvasController: InkController {
     @Published var notebook: Notebook
-    @Published var tool = Tool.pen { didSet { applyTool() } }
-    @Published var color = Theme.inks[0] { didSet { applyTool() } }
-    @Published var width: CGFloat = 3 { didSet { applyTool() } }
-    @Published var fingerDraws = false { didSet { canvas.drawingPolicy = fingerDraws ? .anyInput : .pencilOnly } }
-    @Published private(set) var canUndo = false
-    @Published private(set) var canRedo = false
     @Published private(set) var isPlacing = false
     @Published var pictureMenu: (page: Int, image: UUID)?
-    @Published var errorMessage: String?
 
-    let canvas = NotesCanvasView()
-    let container = UIView() // grey desk behind the pages; the canvas itself must stay transparent
-    private let store: NotebookStore
     private let background: PageBackgroundView
     private let overlay = UIView() // holds a picture while it's being placed
     private var placing: (view: UIImageView, file: String?)?
-    private var toolBeforeSqueeze: Tool?
     private var lastWidth: CGFloat = 0
-    private var saveTask: Task<Void, Never>?
 
     init(notebook: Notebook, store: NotebookStore) {
         self.notebook = notebook
-        self.store = store
         background = PageBackgroundView(renderer: PageRenderer(folder: store.folder(notebook.id)))
-        super.init()
-
-        canvas.drawing = store.drawing(for: notebook.id)
-        canvas.delegate = self
-        canvas.drawingPolicy = .pencilOnly          // palm rejection: Pencil draws, fingers scroll and zoom
-        container.overrideUserInterfaceStyle = .light // paper stays white and ink colours stay true in Dark Mode
-        container.backgroundColor = .systemGray5
-        canvas.frame = container.bounds
-        canvas.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        container.addSubview(canvas)
-        // PencilKit paints its background colour over everything under the ink, so it must be
-        // clear for the page backgrounds (paper, PDFs, pictures) behind it to show.
-        canvas.backgroundColor = .clear
-        canvas.isOpaque = false
+        super.init(store: store, notebookID: notebook.id, file: "drawing.data")
+        container.backgroundColor = .systemGray5 // the desk between pages
         canvas.alwaysBounceVertical = true
         canvas.showsHorizontalScrollIndicator = false
         canvas.contentInset = UIEdgeInsets(top: 72, left: 0, bottom: 40, right: 0) // room for the tool palette
@@ -123,51 +90,11 @@ final class CanvasController: NSObject, ObservableObject, PKCanvasViewDelegate, 
         overlay.isUserInteractionEnabled = false
         canvas.onLayout = { [weak self] in self?.layoutIfWidthChanged() }
 
-        let pencil = UIPencilInteraction()
-        pencil.delegate = self
-        canvas.addInteraction(pencil)
-
         let press = UILongPressGestureRecognizer(target: self, action: #selector(longPress(_:)))
         press.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)] // a finger, so the Pencil keeps drawing
         canvas.addGestureRecognizer(press)
 
         background.show(notebook.pages, paper: notebook.paper)
-        applyTool()
-    }
-
-    // MARK: Tools
-
-    private func applyTool() {
-        switch tool {
-        case .pen: canvas.tool = PKInkingTool(.monoline, color: color, width: width)
-        case .pencil: canvas.tool = PKInkingTool(.pen, color: color, width: width * 1.6)
-        case .highlighter: canvas.tool = PKInkingTool(.marker, color: color == .black ? .systemYellow : color, width: width * 6)
-        case .eraser: canvas.tool = PKEraserTool(.bitmap, width: width * 5)
-        case .lasso: canvas.tool = PKLassoTool()
-        }
-    }
-
-    /// Apple Pencil Pro squeeze: erase while squeezing, back to the previous tool on release.
-    @available(iOS 17.5, *)
-    func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
-        switch squeeze.phase {
-        case .began:
-            guard toolBeforeSqueeze == nil else { return }
-            toolBeforeSqueeze = tool
-            tool = .eraser
-        case .ended, .cancelled:
-            if let previous = toolBeforeSqueeze { tool = previous }
-            toolBeforeSqueeze = nil
-        default:
-            break
-        }
-    }
-
-    func undo() { canvas.undoManager?.undo(); refreshUndo() }
-    func redo() { canvas.undoManager?.redo(); refreshUndo() }
-    private func refreshUndo() {
-        canUndo = canvas.undoManager?.canUndo ?? false
-        canRedo = canvas.undoManager?.canRedo ?? false
     }
 
     // MARK: Layout and zoom
@@ -187,46 +114,19 @@ final class CanvasController: NSObject, ObservableObject, PKCanvasViewDelegate, 
 
     /// PencilKit zooms the ink itself; the page views and content size follow the zoom here.
     private func syncContent() {
-        let z = canvas.zoomScale
         let size = CGSize(width: Layout.contentWidth, height: Layout.contentHeight(notebook.pages))
-        canvas.contentSize = CGSize(width: size.width * z, height: size.height * z)
-        for v in [background, overlay] as [UIView] {
-            v.transform = .identity
-            v.bounds = CGRect(origin: .zero, size: size)
-            v.transform = CGAffineTransform(scaleX: z, y: z)
-            v.center = CGPoint(x: size.width * z / 2, y: size.height * z / 2)
-        }
+        canvas.contentSize = CGSize(width: size.width * canvas.zoomScale, height: size.height * canvas.zoomScale)
+        follow(background, size: size)
+        follow(overlay, size: size)
     }
 
-    func scrollViewDidZoom(_ scrollView: UIScrollView) { syncContent() }
+    override func didZoom() { syncContent() }
 
     /// The page in the middle of the screen.
     var currentPage: Int {
         let mid = (canvas.contentOffset.y + canvas.bounds.height / 2) / canvas.zoomScale
         let rects = Layout.rects(notebook.pages)
         return rects.firstIndex { mid <= $0.maxY + Layout.gap / 2 } ?? rects.count - 1
-    }
-
-    // MARK: Saving
-
-    func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
-        refreshUndo()
-        saveTask?.cancel()
-        saveTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(600))
-            guard !Task.isCancelled else { return }
-            self?.saveDrawing()
-        }
-    }
-
-    func saveNow() {
-        saveTask?.cancel()
-        saveDrawing()
-    }
-
-    private func saveDrawing() {
-        do { try store.saveDrawing(canvas.drawing, for: notebook.id) }
-        catch { errorMessage = "Your latest ink could not be saved: \(error.localizedDescription)" }
     }
 
     func saveNotebook() {
@@ -382,9 +282,8 @@ final class CanvasController: NSObject, ObservableObject, PKCanvasViewDelegate, 
     // MARK: Export
 
     /// A PDF of the whole notebook: page backgrounds as vectors, ink at 3x.
-    func exportPDF() -> URL? {
-        let safeName = notebook.name.components(separatedBy: CharacterSet(charactersIn: "/\\:?%*|\"<>")).joined(separator: "-")
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent((safeName.isEmpty ? "Notes" : safeName) + ".pdf")
+    override func exportPDF() -> URL? {
+        let url = exportURL(notebook.name)
         let pages = notebook.pages, paper = notebook.paper, drawing = canvas.drawing
         let renderer = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: Layout.pageWidth, height: Layout.a4Height))
         do {
@@ -407,7 +306,7 @@ final class CanvasController: NSObject, ObservableObject, PKCanvasViewDelegate, 
 }
 
 struct CanvasRepresentable: UIViewRepresentable {
-    let controller: CanvasController
+    let controller: InkController
     func makeUIView(context: Context) -> UIView { controller.container }
     func updateUIView(_ uiView: UIView, context: Context) {}
 }
