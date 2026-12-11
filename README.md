@@ -26,6 +26,9 @@ It is a web app you install to the iPad home screen. No account, no ads, no trac
 A fully native SwiftUI app built on PencilKit, Apple's own low-latency ink engine:
 - Pen (even line), Pencil (pressure), Highlighter, Eraser and Lasso (select and move ink)
 - Apple Pencil Pro squeeze: hold to erase, let go to return to your tool (iPadOS 17.5+)
+- Stabilizer (Off / Light / Strong): smooths shaky strokes and straightens nearly straight lines
+- Highlighter always sits under your writing
+- Every notebook has a Journal (pages) and an endless Whiteboard
 - The Pencil draws; fingers scroll and pinch-zoom the page, which stays sharp at any zoom
 - Notebooks with covers, PDF import, pictures (long-press a picture with a finger to move or
   delete it), export to PDF, and notebooks visible in the Files app (On My iPad > OpenNotes)
