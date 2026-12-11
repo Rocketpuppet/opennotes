@@ -7,10 +7,8 @@ It is a web app you install to the iPad home screen. No account, no ads, no trac
 - Notebooks with lined, grid, dotted or blank paper
 - Pen (even line), Pencil (width follows Apple Pencil pressure), highlighter, eraser, 6 colors, 3 sizes
 - Smooth, low-latency ink: strokes are curved through the input points, drawn once per display
-  frame, the pen tip is predicted about one frame ahead, and the Pencil is read through Safari's
-  touch events, which report it more often than pointer events
-- Apple Pencil Pro squeeze to erase (iPad app only): hold the squeeze to erase, let go to return
-  to your previous tool
+  frame, and the Pencil is read through Safari's touch events, which report it more often than
+  pointer events
 - Pens with an eraser end or button (Surface, Wacom) erase with it
 - Palm rejection: only the Pencil draws, fingers scroll (toggle **Finger draws** for devices without a pen)
 - Import a PDF (lecture slides, worksheets) as a notebook, or add its pages to an existing one
@@ -24,10 +22,15 @@ It is a web app you install to the iPad home screen. No account, no ads, no trac
 2. Open the URL in **Safari** → Share → **Add to Home Screen**.
 3. Launch it from the home screen. Use **Backup** now and then: notes live only on that iPad.
 
-## iPad app (for Apple Pencil Pro squeeze)
-Safari does not give web pages the Pencil Pro squeeze, so `ios/` holds a small native iPad app that
-shows the same web app and adds squeeze-to-erase. Its notes are separate from the Safari version's:
-move them with Backup and Restore.
+## Native iPad app (`ios/`)
+A fully native SwiftUI app built on PencilKit, Apple's own low-latency ink engine:
+- Pen (even line), Pencil (pressure), Highlighter, Eraser and Lasso (select and move ink)
+- Apple Pencil Pro squeeze: hold to erase, let go to return to your tool (iPadOS 17.5+)
+- The Pencil draws; fingers scroll and pinch-zoom the page, which stays sharp at any zoom
+- Notebooks with covers, PDF import, pictures (long-press a picture with a finger to move or
+  delete it), export to PDF, and notebooks visible in the Files app (On My iPad > OpenNotes)
+
+Needs iPadOS 17 or later. Its notebooks are separate from the web version's.
 
 Each push that changes `ios/` builds an unsigned `.ipa` on GitHub Actions (Actions tab → "iPad app" →
 artifact **OpenNotes-unsigned-ipa**). To install it:
